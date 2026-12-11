@@ -30,7 +30,6 @@ class KronosPredictor:
         """Lazy-load the model."""
         if self._model is None:
             try:
-                from transformers import AutoModelForTokenClassification
                 self._model = AutoModelForTokenClassification.from_pretrained(
                     self.model_name,
                     cache_dir=self.cache_dir,
@@ -46,7 +45,6 @@ class KronosPredictor:
         """Lazy-load the tokenizer."""
         if self._tokenizer is None:
             try:
-                from transformers import AutoTokenizer
                 self._tokenizer = AutoTokenizer.from_pretrained(
                     self.model_name,
                     cache_dir=self.cache_dir,
@@ -96,9 +94,15 @@ class KronosPredictor:
         min_vals = context.min(axis=1, keepdims=True)
         max_vals = context.max(axis=1, keepdims=True)
         range_vals = max_vals - min_vals
+        
+        # Track if original range was zero (single-timestep window or constant values)
+        zero_range = (range_vals == 0).astype(np.float32)
         range_vals = np.where(range_vals == 0, 1.0, range_vals)
-
+        
         context_norm = (context - min_vals) / range_vals
+        
+        # When original range was zero, set normalized value to 0.5 as default
+        context_norm = context_norm * (1.0 - zero_range) + 0.5 * zero_range
 
         return context_norm
 
@@ -123,6 +127,12 @@ class KronosPredictor:
         Returns:
             Dict with prediction results including mean, std, quantiles, samples.
         """
+        # Validate horizon
+        if horizon < 1:
+            raise ValueError("horizon must be at least 1")
+        if horizon > 100:
+            raise ValueError("horizon must be at most 100")
+
         # Prepare context
         context_norm = self._prepare_context(context_ohlcv)
         batch_size, window_size, n_features = context_norm.shape
@@ -229,7 +239,7 @@ class KronosPredictor:
             for h in range(q_ohlcv.shape[0]):
                 q_ohlcv[h, 1] = max(q_ohlcv[h, 1], q_ohlcv[h, 0], q_ohlcv[h, 3])
                 q_ohlcv[h, 2] = min(q_ohlcv[h, 2], q_ohlcv[h, 0], q_ohlcv[h, 3])
-            quantiles[f"p{q:.1f}"] = q_ohlcv.tolist()
+            quantiles[f"p{q}"] = q_ohlcv.tolist()
 
         result = {
             "mean": mean_ohlcv.tolist(),
@@ -383,7 +393,7 @@ class KronosPredictor:
         quantiles = {}
         for q in [0.1, 0.25, 0.5, 0.75, 0.9]:
             q_val = np.percentile(samples_arr, q * 100, axis=0)
-            quantiles[f"p{q:.1f}"] = q_val.tolist()
+            quantiles[f"p{q}"] = q_val.tolist()
 
         result = {
             "mean": mean.tolist(),

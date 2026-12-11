@@ -2,6 +2,7 @@
 
 import pytest
 import numpy as np
+import torch
 from unittest.mock import patch, MagicMock
 
 from app.services.predictor import KronosPredictor, get_predictor
@@ -14,7 +15,8 @@ class TestKronosPredictor:
     def mock_predictor(self):
         """Create a predictor with mocked model and tokenizer."""
         with patch("app.services.predictor.AutoModelForTokenClassification") as mock_model, \
-             patch("app.services.predictor.AutoTokenizer") as mock_tokenizer:
+             patch("app.services.predictor.AutoTokenizer") as mock_tokenizer, \
+             patch("app.services.predictor.torch") as mock_torch:
             mock_model.return_value.from_pretrained.return_value = MagicMock()
             mock_tokenizer.return_value.from_pretrained.return_value = MagicMock()
             predictor = KronosPredictor(model_name="test-model", max_length=512, n_features=5)
