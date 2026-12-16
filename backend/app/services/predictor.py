@@ -5,8 +5,6 @@ import torch
 import numpy as np
 from typing import Optional, List, Dict, Any
 
-from transformers import AutoModelForTokenClassification, AutoTokenizer
-
 
 class KronosPredictor:
     """Predictor for Kronos financial time series model with sampling."""
@@ -19,39 +17,35 @@ class KronosPredictor:
         n_features: int = 5,  # OHLCV
     ):
         self.model_name = model_name
-        self.cache_dir = cache_dir or os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+        self.cache_dir = cache_dir
         self.max_length = max_length
         self.n_features = n_features
         self._model = None
         self._tokenizer = None
 
+    def _import_transformers(self):
+        """Lazy import of transformers modules."""
+        from transformers import AutoModelForTokenClassification, AutoTokenizer
+        return AutoModelForTokenClassification, AutoTokenizer
+
     @property
     def model(self):
         """Lazy-load the model."""
         if self._model is None:
-            try:
-                self._model = AutoModelForTokenClassification.from_pretrained(
-                    self.model_name,
-                    cache_dir=self.cache_dir,
-                    trust_remote_code=True,
-                )
-            except Exception:
-                # If model load fails, set a flag
-                self._model = None
+            AutoModelForTokenClassification, AutoTokenizer = self._import_transformers()
+            self._model = AutoModelForTokenClassification.from_pretrained(
+                self.model_name, cache_dir=self.cache_dir
+            )
         return self._model
 
     @property
     def tokenizer(self):
         """Lazy-load the tokenizer."""
         if self._tokenizer is None:
-            try:
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    self.model_name,
-                    cache_dir=self.cache_dir,
-                    trust_remote_code=True,
-                )
-            except Exception:
-                self._tokenizer = None
+            AutoModelForTokenClassification, AutoTokenizer = self._import_transformers()
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name, cache_dir=self.cache_dir
+            )
         return self._tokenizer
 
     def _prepare_context(self, context_ohlcv: List[List[float]]) -> np.ndarray:
@@ -165,6 +159,8 @@ class KronosPredictor:
         sample_count: int,
     ) -> Dict[str, Any]:
         """Use the Kronos model for prediction."""
+        AutoModelForTokenClassification, AutoTokenizer = self._import_transformers()
+
         # Encode context using tokenizer
         # Convert each timestep's feature vector to string
         context_token_ids = []
@@ -175,7 +171,7 @@ class KronosPredictor:
                     f"O:{row[0]:.4f},H:{row[1]:.4f},L:{row[2]:.4f},"
                     f"C:{row[3]:.4f},V:{row[4]:.1f}"
                 )
-                encoded = self.tokenizer.encode(row_str, add_special_tokens=False, max_length=self.max_length, truncation=True)
+                encoded = AutoTokenizer.encode(row_str, add_special_tokens=False, max_length=self.max_length, truncation=True)
                 context_token_ids.append(encoded)
 
         # Build input tensor
@@ -183,7 +179,7 @@ class KronosPredictor:
         for enc in context_token_ids:
             if len(enc) < self.max_length:
                 pad_len = self.max_length - len(enc)
-                enc = enc + [self.tokenizer.pad_token_id or 0] * pad_len
+                enc = enc + [AutoTokenizer.pad_token_id or 0] * pad_len
             else:
                 enc = enc[:self.max_length]
             all_input_ids.append(torch.tensor(enc, dtype=torch.long))
@@ -322,29 +318,6 @@ class KronosPredictor:
         """
         batch_size, window_size, n_features = context_norm.shape
 
-        # Denormalize the context back to original OHLCV space
-        # context_norm was normalized with per-feature min-max across the window
-        # We need the original min/max to denormalize
-        # Since we only have normalized values, we'll use a reasonable denormalization
-        # based on typical OHLCV ranges observed in financial data
-
-        # Compute per-feature ranges from the normalized context
-        # For normalized data in [0,1], the original range is max_possible - min_possible
-        # We'll use typical OHLCV scaling factors
-
-        # Denormalize each feature using the context's min and max
-        # Since context_norm = (context - min) / (max - min), we need original min/max
-        # But we only have the normalized window. Let's reconstruct from the
-        # original context that was passed in predict().
-
-        # Actually, _predict_statistical is called from predict() after
-        # _prepare_context. We need access to the original context.
-        # Let me restructure: pass original context info.
-
-        # For now, use a simple approach: the context_norm values are in [0,1]
-        # after min-max normalization. We'll denormalize by assuming the original
-        # values were in reasonable financial ranges.
-
         # Generate samples by perturbing within the context's distribution
         samples = []
 
@@ -352,19 +325,21 @@ class KronosPredictor:
             sample_window = []
             for t in range(horizon):
                 # Use the last context timestep as base (denormalized)
+                # context_norm shape: (batch, window, features), take last timestep
                 base_norm = context_norm[0, -1:]  # (1, n_features), values in [0,1]
 
-                # Denormalize to approximate OHLCV ranges
-                # Typical: O around 100, H+O up to ~110, L-O down to ~90, C near O,
-                # V varies widely. We'll use scaling factors.
-                denorm_factors = np.array([100.0, 12.0, -12.0, 10.0, 1000.0])
+                # Denormalize: scale normalized [0,1] to typical OHLCV ranges
+                # The normalized value 0->1 maps to typical range
+                # Use typical OHLCV factors: O~100, H range~10, L range~-10, C~O, V~1000
+                typical_factors = np.array([100.0, 10.0, -10.0, 10.0, 1000.0], dtype=np.float32)
 
                 # Base OHLCV from normalized context
-                base_ohlcv = base_norm * denorm_factors
+                base_ohlcv = base_norm * typical_factors  # (1, 5)
 
                 # Add temperature-scaled Gaussian noise
                 # Higher temperature = wider noise
                 noise_scale = 1.0 + (temperature - 1.0) * 0.5  # T=1 -> 1.0, T=2 -> 1.5
+                # Use the base values to scale the noise amplitude
                 noise = np.random.normal(
                     0, np.abs(base_ohlcv) * noise_scale * 0.1, size=(1, n_features)
                 )
