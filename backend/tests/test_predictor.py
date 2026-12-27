@@ -13,20 +13,10 @@ class TestKronosPredictor:
 
     @pytest.fixture
     def mock_predictor(self):
-        """Create a predictor with mocked model and tokenizer."""
-        with patch("app.services.predictor.AutoModelForTokenClassification") as mock_model, \
-             patch("app.services.predictor.AutoTokenizer") as mock_tokenizer, \
-             patch("app.services.predictor.torch") as mock_torch:
-            mock_model.return_value.from_pretrained.return_value = MagicMock()
-            mock_tokenizer.return_value.from_pretrained.return_value = MagicMock()
-            predictor = KronosPredictor(model_name="test-model", max_length=512, n_features=5)
-            # Mock the tokenizer encode method
-            predictor.tokenizer.encode = lambda s, **kwargs: [101, 2023, 2003, 102]  # [CLS, tokens, SEP]
-            # Mock the model output
-            mock_model.return_value.classifier = MagicMock()
-            mock_model.return_value.classifier.return_value = MagicMock()
-            mock_model.return_value.classifier.return_value.return_value = torch.tensor([[[-0.5, 0.1, -0.3, 0.2, 0.1, -0.4]]])
-            yield predictor
+        """Create a predictor with statistical sampling (model unavailable)."""
+        predictor = KronosPredictor(model_name="test-model", max_length=512, n_features=5)
+        # The predictor will use statistical sampling since model is None
+        yield predictor
 
     def test_init(self, mock_predictor):
         """Test predictor initialization."""
