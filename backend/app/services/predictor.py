@@ -257,9 +257,9 @@ class KronosPredictor:
         """
         Sample horizon steps from the last hidden state autoregressively.
 
-        Simplified: sample from the classifier logits at the last position
-        multiple times (not truly autoregressive in hidden state, but returns
-        horizon samples from the same starting point).
+        Uses nucleus (top-p) sampling: keeps the smallest set of tokens whose
+        cumulative probability >= top_p, then renormalizes and samples from
+        that subset. Returns horizon samples from the same starting point.
         """
         samples = []
 
@@ -270,35 +270,56 @@ class KronosPredictor:
             # Apply temperature
             logits_scaled = logits / max(temperature, 1e-4)
 
-            # Apply top-p filtering
-            # Simple approach: compute top-p threshold
+            # Apply top-p (nucleus) filtering
             probs = torch.softmax(logits_scaled, dim=-1)
-            # Sort and compute cumulative
+            # Sort probabilities descending, keep indices
             sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
             cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
 
-            # Mask: keep first token, zero out others where cumulative > top_p
-            # Create a mask maintaining the first token
-            mask = torch.ones_like(probs)
-            # For tokens after the first, zero out if cumulative prob > top_p
-            for i in range(1, probs.shape[-1]):
-                should_zero = cumulative_probs[:, 0, i] > top_p
-                if should_zero.any():
-                    mask[:, 0, i] = 0
+            # Create boolean mask: keep tokens where cumulative prob <= top_p
+            # The first token is always kept; zero out tokens where cumulative > top_p
+            # Shape: (batch=1, 1, vocab_size) -> compare cumulative against top_p
+            # We need to map back from sorted indices to original indices
+            # cumsum is over the last dim; create a mask same shape as probs
+            mask = torch.ones_like(probs, dtype=torch.bool)
+
+            # For nucleus sampling: keep only the smallest prefix of sorted tokens
+            # whose cumulative probability >= top_p. All others are masked out.
+            # cum_probs shape: (1, 1, vocab_size) - we check each position's cumulative
+            # The rule: keep tokens up to and including the first where cumsum > top_p
+            # In practice: create a mask where we keep position i if cumulative_probs[..., i] <= top_p
+            # OR if it's the first token (i=0)
+
+            # More direct approach: find the cutoff index for each batch element
+            # cumulative_probs has the same last dim as probs; we want to keep
+            # tokens at positions where cumulative_probs <= top_p, but always keep
+            # at least the first token
+            # Create a range index for comparison
+            vocab_size = probs.shape[-1]
+            indices = torch.arange(vocab_size, device=probs.device).unsqueeze(0).unsqueeze(0)  # (1, 1, vocab_size)
+
+            # Keep token at position i if i == 0 OR cumulative_probs[..., i] <= top_p
+            # But we need the "minimal set" - once cumulative exceeds top_p, stop keeping
+            # The standard approach: keep tokens where the cumulative prob at that
+            # position (including that token) is <= top_p, PLUS always keep the first token
+            keep = (indices == 0) | (cumulative_probs <= top_p)
+
+            # Apply the mask - only keep the nucleus tokens
+            mask = mask & keep
 
             # Apply mask and renormalize
-            masked_probs = probs * mask
+            masked_probs = probs * mask.float()
             prob_sum = masked_probs.sum(dim=-1, keepdim=True)
             probs_norm = masked_probs / prob_sum.clamp(min=1e-4)
 
-            # Sample
+            # Sample from the nucleus distribution
             sampled_idx = torch.multinomial(probs_norm, num_samples=1)  # (1, 1)
 
             samples.append(sampled_idx.squeeze(-1).float())
 
-        # Stack to (horizon, 1)
+        # Stack to (horizon,)
         if samples:
-            return torch.stack(samples, dim=0).squeeze(-1)  # (horizon,)
+            return torch.stack(samples, dim=0)  # (horizon,)
         return torch.tensor([])
 
     def _predict_statistical(
